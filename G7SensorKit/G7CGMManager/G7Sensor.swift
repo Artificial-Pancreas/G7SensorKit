@@ -716,23 +716,31 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
         // Ours by identifier once paired, even before the first reading has
         // supplied a sensor ID; otherwise the hand-off connection's events
         // went unlogged and its disconnect left the pending flags set.
-        if isOurSensor(peripheralManager) {
+        let ours = isOurSensor(peripheralManager)
+        if ours {
             shouldStopScanning = true
-            peripheralManager.peripheral.readRSSI()
             let name = credentials.sensorID ?? peripheralManager.peripheral.name ?? "sensor"
             delegateQueue.async {
                 self.delegate?.sensorDidConnect(self, name: name)
             }
         }
 
+        // readRSSI waits on bluetoothd, so it goes after the time-critical setup.
         switch mode {
         case .direct:
             authenticate(peripheralManager)
+            if ours {
+                peripheralManager.peripheral.readRSSI()
+            }
 
         case .eavesdropping:
             peripheralManager.perform { (peripheral) in
                 // Control first: the reading arrives there about half a second after the link comes up.
-                self.listenToControlBeforeAuthentication(peripheral)
+                // Not on a sensor we're only identifying: unbonded, it answers with insufficient
+                // authentication and iOS starts a pairing that fails and drops the link.
+                if ours {
+                    self.listenToControlBeforeAuthentication(peripheral)
+                }
                 // .default so this survives into a sysdiagnose: info and debug are
                 // memory-only and are not written to the log archive, which makes the
                 // auth handshake invisible in field diagnostics.
@@ -745,9 +753,17 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
                         self.delegate?.sensor(self, didError: error)
                     }
                 }
+                if ours {
+                    peripheralManager.peripheral.readRSSI()
+                }
             }
         }
         return shouldStopScanning
+    }
+
+    // Control first: the reading arrives there about half a second after the link comes up.
+    func bluetoothManagerEarlySubscriptions(_ manager: G7BluetoothManager) -> [CGMServiceCharacteristicUUID] {
+        mode == .eavesdropping ? [.control, .authentication] : []
     }
 
     func bluetoothManager(_ manager: G7BluetoothManager, readyingFailed peripheralManager: G7PeripheralManager, with error: Error) {
@@ -829,7 +845,7 @@ public final class G7Sensor: G7BluetoothManagerDelegate {
             return .makeActive
         } else if credentials.sensorID == nil {
             logToDevice("Connecting to \(name) to identify it", type: .connection)
-            return .connect
+            return .identify
         }
 
         log.info("Not connecting to peripheral: %{public}@", name)
